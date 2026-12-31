@@ -8,7 +8,10 @@ allocator’s resize and remap behavior. The status-only sampler observes RSS
 and threads without allocating or reading memory maps. Pixel helpers
 compare native XRGB captures and decode the finite P6 capture envelope.
 Evidence helpers stream SHA-256 identities, freeze executables and replace
-typed JSON atomically. Statistics summarize finite, nonempty sample sets.
+typed JSON atomically. Statistics summarize finite, nonempty sample sets. Linux hardware counters
+observe one thread’s user-mode cycles, instructions, cache and branch events.
+Raw counts and enabled/running times accompany scaled estimates; unavailable
+events retain their reason.
 
 Import the `debug` module from the exact package revision. Choose the
 individual observation namespace from `src/root.zig`. Run `zig build check`

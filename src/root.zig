@@ -7,6 +7,8 @@ pub const allocation = @import("allocation.zig");
 pub const clock = @import("clock.zig");
 /// File identities, snapshots and atomic JSON receipts.
 pub const evidence = @import("evidence.zig");
+/// Linux thread-scoped user-mode hardware counters.
+pub const hardware_counters = @import("hardware_counters.zig");
 /// Exact RGB capture observations.
 pub const pixels = @import("pixels.zig");
 /// Linux numeric process and descriptor observations.
