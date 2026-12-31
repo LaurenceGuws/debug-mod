@@ -13,7 +13,7 @@ pub fn hash(bytes: []const u8) Hash {
     return std.fmt.bytesToHex(hash_bytes, .lower);
 }
 
-/// Stream a file into a SHA-256 digest.
+/// Stream a file smaller than 512 MiB into a SHA-256 digest.
 pub fn digest(io: Io, dir: Io.Dir, path: []const u8) !Hash {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
@@ -47,7 +47,7 @@ pub const BinaryIdentity = struct { sha256: Hash, bytes: u64, source: []const u8
 /// Frozen executable path and immutable measured identity.
 pub const FrozenBinary = struct { path: []const u8, identity: BinaryIdentity };
 
-/// Create and resolve a new evidence directory owned by this invocation.
+/// Create and resolve a new evidence directory using the caller's arena.
 pub fn freshDirectory(io: Io, a: std.mem.Allocator, parent: []const u8, requested: ?[]const u8) ![]const u8 {
     const cwd = Io.Dir.cwd();
     if (requested) |path| {
@@ -63,7 +63,7 @@ pub fn freshDirectory(io: Io, a: std.mem.Allocator, parent: []const u8, requeste
     return cwd.realPathFileAlloc(io, name, a);
 }
 
-/// Freeze one executable by content and retain the exact source identity.
+/// Freeze one executable by content with arena-owned paths and exact source identity.
 pub fn freezeBinary(io: Io, a: std.mem.Allocator, output: Io.Dir, output_path: []const u8, original: []const u8, dest: []const u8) !FrozenBinary {
     const cwd = Io.Dir.cwd();
     const source = try cwd.realPathFileAlloc(io, original, a);

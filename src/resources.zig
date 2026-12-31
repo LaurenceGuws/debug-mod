@@ -220,7 +220,8 @@ fn treeMemory(a: Allocator, io: Io, root: TreeMember) !Tree {
 }
 
 /// Read one process root and its bounded descendant tree. Missing trees
-/// retain the exact failure instead of substituting zero memory.
+/// retain the exact failure instead of substituting zero memory. Member
+/// strings and receipts use the caller's arena.
 pub fn sample(io: Io, a: Allocator, pid: i32, start: Io.Timestamp) !Sample {
     const root = try readMember(a, io, pid);
     var failure: ?[]const u8 = null;

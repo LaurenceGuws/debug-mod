@@ -118,7 +118,7 @@ fn counters(io: Io, a: Allocator, pid: i32, name: []const u8) !Counters {
     return numeric(a, bytes);
 }
 
-/// Capture all process accounting fields at one lifecycle boundary.
+/// Capture process accounting at one boundary; counters use the caller's arena.
 pub fn sample(io: Io, a: Allocator, pid: i32) !Sample {
     const counts = try stat(io, pid);
     const sched = read(io, a, pid, "schedstat") catch |err| switch (err) {
