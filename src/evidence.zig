@@ -15,15 +15,23 @@ pub fn hash(bytes: []const u8) Hash {
 
 /// Stream a file smaller than 512 MiB into a SHA-256 digest.
 pub fn digest(io: Io, dir: Io.Dir, path: []const u8) !Hash {
+    return digestBelow(io, dir, path, 512 * 1024 * 1024);
+}
+
+/// Stream a file strictly smaller than the caller's byte limit.
+pub fn digestBelow(io: Io, dir: Io.Dir, path: []const u8, limit: usize) !Hash {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     var buffer: [65536]u8 = undefined;
     var reader = file.readerStreaming(io, &.{});
     var hasher = Sha256.init(.{});
-    for (0..8192) |_| {
-        const len = try reader.interface.readSliceShort(&buffer);
+    var remaining = limit;
+    while (remaining != 0) {
+        const chunk = buffer[0..@min(buffer.len, remaining)];
+        const len = try reader.interface.readSliceShort(chunk);
+        remaining -= len;
         hasher.update(buffer[0..len]);
-        if (len < buffer.len) return std.fmt.bytesToHex(hasher.finalResult(), .lower);
+        if (len < chunk.len) return std.fmt.bytesToHex(hasher.finalResult(), .lower);
     }
     return error.FileTooLarge;
 }
@@ -96,6 +104,18 @@ pub fn freezeBinary(io: Io, a: std.mem.Allocator, output: Io.Dir, output_path: [
     const path = try std.fs.path.join(a, &.{ output_path, dest });
     try out.link(io);
     return .{ .identity = .{ .sha256 = actual, .bytes = copied, .source = source }, .path = path };
+}
+
+test "streaming identity observes the exact exclusive limit across chunks" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const bytes: [65537]u8 = @splat(97);
+    try temp.dir.writeFile(io, .{ .sub_path = "sample", .data = &bytes });
+    for ([_]usize{ 0, 1, 65536, bytes.len }) |limit| {
+        try std.testing.expectError(error.FileTooLarge, digestBelow(io, temp.dir, "sample", limit));
+    }
+    try std.testing.expectEqual(hash(&bytes), try digestBelow(io, temp.dir, "sample", bytes.len + 1));
 }
 
 test "atomic evidence replacement and exclusive executable snapshots" {
