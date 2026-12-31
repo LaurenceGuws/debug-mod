@@ -15,6 +15,8 @@ pub const pixels = @import("pixels.zig");
 pub const proc = @import("proc.zig");
 /// Bounded process tree observations and stable CPU intervals.
 pub const resources = @import("resources.zig");
+/// Export completed typed trace spans.
+pub const trace = @import("trace.zig");
 /// Finite statistical summaries.
 pub const statistics = @import("statistics.zig");
 

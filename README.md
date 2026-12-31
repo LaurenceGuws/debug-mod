@@ -11,7 +11,8 @@ Evidence helpers stream SHA-256 identities, freeze executables and replace
 typed JSON atomically. Statistics summarize finite, nonempty sample sets. Linux hardware counters
 observe one thread’s user-mode cycles, instructions, cache and branch events.
 Raw counts and enabled/running times accompany scaled estimates; unavailable
-events retain their reason.
+events retain their reason. Completed enum-tagged spans can be exported to
+Perfetto trace-event JSON from caller-owned storage, after the observed work.
 
 Import the `debug` module from the exact package revision. Choose the
 individual observation namespace from `src/root.zig`. Run `zig build check`
