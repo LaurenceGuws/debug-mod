@@ -70,7 +70,8 @@ pub const Sample = struct {
     tree_error: ?[]const u8,
 };
 
-fn memory(bytes: []const u8) !Memory {
+/// Decode required memory counters and optional smaps rollup fields.
+pub fn parseMemory(bytes: []const u8) !Memory {
     var result: Memory = .{ .pss_kib = 0, .rss_kib = 0, .swap_kib = 0 };
     var found: u8 = 0;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -123,14 +124,7 @@ fn status(bytes: []const u8) !Status {
 }
 
 /// Read a proc pseudo-file through a bounded streaming buffer.
-pub fn readProc(io: Io, name: []const u8, buffer: []u8) ![]const u8 {
-    const file = try Io.Dir.cwd().openFile(io, name, .{});
-    defer file.close(io);
-    var stream = file.readerStreaming(io, &.{});
-    const count = try stream.interface.readSliceShort(buffer);
-    if (count == buffer.len) return error.ProcReceiptTooLarge;
-    return buffer[0..count];
-}
+pub const readProc = proc.readPathInto;
 
 fn readMember(a: Allocator, io: Io, pid: i32) !TreeMember {
     var name: [128]u8 = undefined;
@@ -138,7 +132,7 @@ fn readMember(a: Allocator, io: Io, pid: i32) !TreeMember {
     const stat_name = try std.fmt.bufPrint(&name, "/proc/{d}/stat", .{pid});
     const before = (try proc.parseStat(try readProc(io, stat_name, &buffer))).counts.start_ticks;
     const memory_name = try std.fmt.bufPrint(&name, "/proc/{d}/smaps_rollup", .{pid});
-    const mem = try memory(try readProc(io, memory_name, &buffer));
+    const mem = try parseMemory(try readProc(io, memory_name, &buffer));
     const status_name = try std.fmt.bufPrint(&name, "/proc/{d}/status", .{pid});
     const state = try status(try readProc(io, status_name, &buffer));
     const after_name = try std.fmt.bufPrint(&name, "/proc/{d}/stat", .{pid});
@@ -352,8 +346,8 @@ pub const Summary = struct {
 };
 
 test "proc receipts reject missing measurements and parse process names with parentheses" {
-    try std.testing.expectEqual(Memory{ .pss_kib = 12, .rss_kib = 30, .swap_kib = 0, .anonymous_kib = 4 }, try memory("Rss: 30 kB\nPss: 12 kB\nSwap: 0 kB\nAnonymous: 4 kB\n"));
-    try std.testing.expectError(error.IncompleteMemorySample, memory("Pss: 0 kB\n"));
+    try std.testing.expectEqual(Memory{ .pss_kib = 12, .rss_kib = 30, .swap_kib = 0, .anonymous_kib = 4 }, try parseMemory("Rss: 30 kB\nPss: 12 kB\nSwap: 0 kB\nAnonymous: 4 kB\n"));
+    try std.testing.expectError(error.IncompleteMemorySample, parseMemory("Pss: 0 kB\n"));
     const value = try proc.parseStat("12 (child ) one) S 1 2 3 4 5 6 7 8 9 10 11 19 0 0 0 0 0 0 77 1 1");
     try std.testing.expectEqual(@as(u64, 30), value.counts.cpu_ticks);
     try std.testing.expectEqual(@as(u64, 77), value.counts.start_ticks);
@@ -386,6 +380,8 @@ test "live process observations preserve identities and memory" {
     defer arena.deinit();
     const a = arena.allocator();
     const pid = std.os.linux.getpid();
+    const status_sample = try proc.memoryStatus(io, pid);
+    try std.testing.expect(status_sample.threads > 0);
     const direct = try proc.sample(io, a, pid);
     try std.testing.expect(direct.threads > 0);
     try std.testing.expect(try proc.get(direct.smaps, "Rss_kib") > 0);

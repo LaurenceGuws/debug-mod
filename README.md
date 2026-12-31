@@ -3,7 +3,9 @@
 Dependency-free Zig diagnostic observations for benchmarks, simulations,
 qualification and local telemetry. Linux process samplers report kernel
 accounting, including root and bounded descendant memory and stable CPU
-intervals. Allocation tracking counts requested Zig bytes. Pixel helpers
+intervals. Allocation tracking counts requested Zig bytes and preserves the backing
+allocator’s resize and remap behavior. The status-only sampler observes RSS
+and threads without allocating or reading memory maps. Pixel helpers
 compare native XRGB captures and decode the finite P6 capture envelope.
 Evidence helpers stream SHA-256 identities, freeze executables and replace
 typed JSON atomically. Statistics summarize finite, nonempty sample sets.
