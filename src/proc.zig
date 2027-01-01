@@ -142,7 +142,7 @@ pub fn parseMemoryStatus(bytes: []const u8) !MemoryStatus {
     var seen: u8 = 0;
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
-        const field = counter(line) orelse continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         inline for (.{
             .{ "VmRSS", "rss_kib", true },
             .{ "VmHWM", "rss_hwm_kib", true },
@@ -150,7 +150,8 @@ pub fn parseMemoryStatus(bytes: []const u8) !MemoryStatus {
             .{ "RssFile", "rss_file_kib", true },
             .{ "Threads", "threads", false },
         }, 0..) |entry, index| {
-            if (std.mem.eql(u8, field.key, entry[0])) {
+            if (std.mem.eql(u8, line[0..colon], entry[0])) {
+                const field = counter(line) orelse return error.InvalidMemoryStatus;
                 const bit: u8 = 1 << index;
                 if (seen & bit != 0 or field.kib != entry[2]) return error.InvalidMemoryStatus;
                 @field(result, entry[1]) = try std.fmt.parseInt(usize, field.value, 10);
@@ -170,10 +171,11 @@ pub fn memoryStatus(io: Io, pid: i32) !MemoryStatus {
 }
 
 test "selective status requires distinct numeric fields and exact units" {
-    const bytes = "VmRSS: 30 kB\nVmHWM: 48 kB\nRssAnon: 12 kB\nRssFile: 18 kB\nThreads: 2\n";
+    const memory = "VmRSS: 30 kB\nVmHWM: 48 kB\nRssAnon: 12 kB\nRssFile: 18 kB\n";
+    const bytes = memory ++ "Threads: 2\n";
     const expected: MemoryStatus = .{ .rss_kib = 30, .rss_hwm_kib = 48, .rss_anon_kib = 12, .rss_file_kib = 18, .threads = 2 };
     try std.testing.expectEqual(expected, try parseMemoryStatus(bytes));
-    try std.testing.expectError(error.IncompleteMemoryStatus, parseMemoryStatus("VmRSS: 30 kB\n"));
+    try std.testing.expectError(error.IncompleteMemoryStatus, parseMemoryStatus(memory));
     try std.testing.expectError(error.InvalidMemoryStatus, parseMemoryStatus(bytes ++ "VmRSS: 30 kB\n"));
     try std.testing.expectError(error.InvalidMemoryStatus, parseMemoryStatus("VmRSS: 30\n" ++ bytes));
 }

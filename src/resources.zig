@@ -100,26 +100,26 @@ pub fn parseMemory(bytes: []const u8) !Memory {
 }
 
 fn status(bytes: []const u8) !Status {
-    var result: Status = .{ .threads = 0, .voluntary_context_switches = 0, .nonvoluntary_context_switches = 0 };
-    var found: u8 = 0;
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var result: Status = undefined;
+    var seen: u8 = 0;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
-        const field = proc.counter(line) orelse continue;
-        if (field.kib) continue;
-        const key = field.key;
-        const value = field.value;
-        if (std.mem.eql(u8, key, "Threads")) {
-            result.threads = try std.fmt.parseInt(u32, value, 10);
-            found |= 1;
-        } else if (std.mem.eql(u8, key, "voluntary_ctxt_switches")) {
-            result.voluntary_context_switches = try std.fmt.parseInt(u64, value, 10);
-            found |= 2;
-        } else if (std.mem.eql(u8, key, "nonvoluntary_ctxt_switches")) {
-            result.nonvoluntary_context_switches = try std.fmt.parseInt(u64, value, 10);
-            found |= 4;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        inline for (.{
+            .{ "Threads", "threads" },
+            .{ "voluntary_ctxt_switches", "voluntary_context_switches" },
+            .{ "nonvoluntary_ctxt_switches", "nonvoluntary_context_switches" },
+        }, 0..) |entry, index| {
+            if (std.mem.eql(u8, line[0..colon], entry[0])) {
+                const field = proc.counter(line) orelse return error.InvalidStatusSample;
+                const bit: u8 = 1 << index;
+                if (seen & bit != 0 or field.kib) return error.InvalidStatusSample;
+                @field(result, entry[1]) = try std.fmt.parseInt(@FieldType(Status, entry[1]), field.value, 10);
+                seen |= bit;
+            }
         }
     }
-    if (found != 7 or result.threads == 0) return error.IncompleteStatusSample;
+    if (seen != 0b111 or result.threads == 0) return error.IncompleteStatusSample;
     return result;
 }
 
@@ -391,4 +391,28 @@ test "live process observations preserve identities and memory" {
     try std.testing.expectEqual(pid, tree.members[0].pid);
     try std.testing.expect(tree.members[0].start_ticks > 0);
     try std.testing.expect(tree.rss_kib >= receipt.rss_kib);
+}
+
+test "process status requires one thread count and both distinct switch counters" {
+    const threads = "Threads: 2\n";
+    const voluntary = "voluntary_ctxt_switches: 0\n";
+    const involuntary = "nonvoluntary_ctxt_switches: 17\n";
+    const bytes = threads ++ voluntary ++ involuntary;
+    const expected: Status = .{ .threads = 2, .voluntary_context_switches = 0, .nonvoluntary_context_switches = 17 };
+    try std.testing.expectEqual(expected, try status(bytes));
+    try std.testing.expectError(error.IncompleteStatusSample, status(voluntary ++ involuntary));
+    try std.testing.expectError(error.IncompleteStatusSample, status(threads ++ involuntary));
+    try std.testing.expectError(error.IncompleteStatusSample, status(threads ++ voluntary));
+    try std.testing.expectError(error.InvalidStatusSample, status(bytes ++ voluntary));
+    try std.testing.expectError(error.InvalidStatusSample, status(bytes ++ involuntary));
+}
+
+test "both status readers reject ambiguous thread counts in the same record" {
+    const bytes = "VmRSS: 30 kB\nVmHWM: 48 kB\nRssAnon: 12 kB\nRssFile: 18 kB\n" ++
+        "Threads: 2\nvoluntary_ctxt_switches: 0\nnonvoluntary_ctxt_switches: 17\n";
+    try std.testing.expectEqual((try proc.parseMemoryStatus(bytes)).threads, (try status(bytes)).threads);
+    inline for (.{ "Threads: 2\n", "Threads: 3\n", "Threads: 3 kB\n", "Threads: 3 extra\n", "Threads:\n" }) |duplicate| {
+        try std.testing.expectError(error.InvalidMemoryStatus, proc.parseMemoryStatus(bytes ++ duplicate));
+        try std.testing.expectError(error.InvalidStatusSample, status(bytes ++ duplicate));
+    }
 }

@@ -15,8 +15,19 @@ events retain their reason. Completed enum-tagged spans can be exported to
 Perfetto trace-event JSON from caller-owned storage, after the observed work.
 
 Import the `debug` module from the exact package revision. Choose the
-individual observation namespace from `src/root.zig`. Run `zig build check`
-with the pinned Zig compiler to execute source audits and native tests.
+individual observation namespace from `src/root.zig`.
+
+## Development
+
+Use the Zig version pinned in `.zigversion`.
+
+- `zig build test` runs the native tests with Zig alone.
+- `zig build check` (also the default `zig build`) runs the same tests,
+  checks formatting and runs `zig-audit check`. Install `zig-audit` on
+  `PATH` and run from the Git checkout for this full gate.
+
+## Ownership
+
 Process and evidence collections borrow a caller-owned arena for their
 lifetime. Tracking allocators require exclusive access or caller
 synchronization.
