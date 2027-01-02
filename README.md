@@ -17,6 +17,23 @@ Perfetto trace-event JSON from caller-owned storage, after the observed work.
 Import the `debug` module from the exact package revision. Choose the
 individual observation namespace from `src/root.zig`.
 
+## Optional process GPU observations
+
+Call `gpu.read(io, arena, pid, start_ticks)` explicitly. The caller owns the
+arena and chooses the process. A changed start tick rejects the sample.
+No watcher, child discovery, external executable or mandatory GPU library.
+The reader checks up to 4,096 descriptors, 16 KiB per DRM fdinfo and 64
+unique clients. Count each driver/device/client identity once per snapshot.
+Engine counters are cumulative nanoseconds; resident memory is in bytes by
+region. Missing keys are unknown, not zeros. Different engines may overlap.
+
+Only an observed NVIDIA device descriptor enables optional runtime NVML
+loading in a dynamically linked libc consumer. Graphics and compute lists
+are not summed. Utilization is the latest matching sample within five seconds
+and after process birth, with its driver timestamp in microseconds. A repeated
+timestamp is not new data. Missing samples are null. The memory activity
+percentage is not framebuffer occupancy. Non-atomic results may be partial.
+
 ## Development
 
 Use the Zig version pinned in `.zigversion`.

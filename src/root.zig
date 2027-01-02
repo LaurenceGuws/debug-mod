@@ -9,6 +9,8 @@ pub const clock = @import("clock.zig");
 pub const evidence = @import("evidence.zig");
 /// Linux thread-scoped user-mode hardware counters.
 pub const hardware_counters = @import("hardware_counters.zig");
+/// Optional per-process Linux GPU observations.
+pub const gpu = @import("gpu.zig");
 /// Exact RGB capture observations.
 pub const pixels = @import("pixels.zig");
 /// Linux numeric process and descriptor observations.
