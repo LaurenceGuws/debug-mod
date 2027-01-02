@@ -146,13 +146,15 @@ fn scan(session: *Session, io: std.Io, a: Allocator, pid: i32, start_ticks: u64)
     }
     result.drm = clients.items;
     if (drm_seen and clients.items.len == 0 and !nvidia) result.partial = true;
-    if (nvidia) try addNvidia(session, a, @intCast(pid), start_ticks, &result);
+    if (nvidia) try addNvidia(session, a, @intCast(pid), start_ticks, .boundary, &result);
     if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
     return result;
 }
 
-fn addNvidia(session: *Session, a: Allocator, pid: u32, start_ticks: u64, result: *Snapshot) !void {
-    query(session, a, pid, start_ticks, result) catch |err| {
+const Phase = enum { boundary, activity };
+
+fn addNvidia(session: *Session, a: Allocator, pid: u32, start_ticks: u64, phase: Phase, result: *Snapshot) !void {
+    query(session, a, pid, start_ticks, phase, result) catch |err| {
         if (err == error.OutOfMemory) return err;
         result.partial = true;
         result.nvml_error = @errorName(err);
@@ -437,12 +439,13 @@ pub const Session = struct {
         return .{ .devices = rows[0..length], .partial = partial };
     }
 
-    /// NVIDIA-only interval tick after a full scan identified NVIDIA usage.
+    /// Activity-only tick: check PID and driver timestamps without listing
+    /// every graphics and compute process for unused framebuffer sizes.
     pub fn readNvidia(self: *Session, io: std.Io, a: Allocator, pid: i32, start_ticks: u64) !Snapshot {
         if (pid <= 0) return error.InvalidPid;
         if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
         var result: Snapshot = .{};
-        try addNvidia(self, a, @intCast(pid), start_ticks, &result);
+        try addNvidia(self, a, @intCast(pid), start_ticks, .activity, &result);
         if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
         return result;
     }
@@ -453,7 +456,7 @@ pub const Session = struct {
     }
 };
 
-fn query(session: *Session, a: Allocator, pid: u32, start_ticks: u64, result: *Snapshot) !void {
+fn query(session: *Session, a: Allocator, pid: u32, start_ticks: u64, phase: Phase, result: *Snapshot) !void {
     if (comptime !@import("builtin").link_libc or @import("builtin").link_mode == .static) return error.DynamicLoaderUnavailable;
     const api = try session.getDriver();
     const devices = try api.deviceCount();
@@ -473,7 +476,7 @@ fn query(session: *Session, a: Allocator, pid: u32, start_ticks: u64, result: *S
         }
         var active = false;
         var memory: ?u64 = null;
-        for (api.processes) |maybe_list| {
+        if (phase == .boundary) for (api.processes) |maybe_list| {
             if (maybe_list) |list| {
                 var entries: [256]Process = undefined;
                 var n: u32 = entries.len;
@@ -484,8 +487,8 @@ fn query(session: *Session, a: Allocator, pid: u32, start_ticks: u64, result: *S
                     };
                 } else result.partial = true;
             } else result.partial = true;
-        }
-        if (!active) continue;
+        };
+        if (phase == .boundary and !active) continue;
         var row = Nvidia{ .uuid = try api.readUuid(a, dev), .framebuffer_bytes = memory, .utilization = null };
         if (api.utilization) |get| {
             var samples: [1024]Sample = undefined;
@@ -493,6 +496,7 @@ fn query(session: *Session, a: Allocator, pid: u32, start_ticks: u64, result: *S
             const rc = get(dev, &samples, &n, since);
             if (rc == 0 and n <= samples.len) row.utilization = latest(samples[0..n], pid, since, try clock.now(.REALTIME) / 1000) else if (rc != nvml_not_found) result.partial = true;
         } else result.partial = true;
+        if (phase == .activity and row.utilization == null) continue;
         try rows.append(a, row);
     }
     result.nvidia = rows.items;
