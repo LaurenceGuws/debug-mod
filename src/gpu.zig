@@ -1,4 +1,4 @@
-//! Linux per-process GPU counters. No process discovery, waiting or rate policy.
+//! Linux process and NVIDIA board GPU counters. No process discovery, waiting or rate policy.
 const std = @import("std");
 const proc = @import("proc.zig");
 const clock = @import("clock.zig");
@@ -94,6 +94,14 @@ fn parse(a: Allocator, bytes: []const u8, prior: []const Client) !?Client {
 
 /// Sample one already selected process. Check its start ticks before and after collection.
 pub fn read(io: std.Io, a: Allocator, pid: i32, start_ticks: u64) !Snapshot {
+    var session: Session = .{};
+    errdefer session.deinit();
+    var snapshot = try session.readProcess(io, a, pid, start_ticks);
+    if (!session.close()) snapshot.partial = true;
+    return snapshot;
+}
+
+fn scan(session: *Session, io: std.Io, a: Allocator, pid: i32, start_ticks: u64) !Snapshot {
     if (pid <= 0) return error.InvalidPid;
     if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
     var result: Snapshot = .{};
@@ -105,6 +113,7 @@ pub fn read(io: std.Io, a: Allocator, pid: i32, start_ticks: u64) !Snapshot {
     var nvidia = false;
     var drm_seen = false;
     var descriptors: usize = 0;
+    var invalid_clients: usize = 0;
     while (try it.next(io)) |entry| {
         if (descriptors == 4096 or clients.items.len == 64) {
             result.partial = true;
@@ -128,19 +137,26 @@ pub fn read(io: std.Io, a: Allocator, pid: i32, start_ticks: u64) !Snapshot {
         const client = parse(a, info, clients.items) catch |err| {
             if (err == error.OutOfMemory) return err;
             result.partial = true;
+            // Failed parses may have retained a partial row in the sample arena.
+            invalid_clients += 1;
+            if (invalid_clients >= 64) break;
             continue;
         };
         if (client) |value| try clients.append(a, value);
     }
     result.drm = clients.items;
     if (drm_seen and clients.items.len == 0 and !nvidia) result.partial = true;
-    if (nvidia) query(a, @intCast(pid), start_ticks, &result) catch |err| {
+    if (nvidia) try addNvidia(session, a, @intCast(pid), start_ticks, &result);
+    if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
+    return result;
+}
+
+fn addNvidia(session: *Session, a: Allocator, pid: u32, start_ticks: u64, result: *Snapshot) !void {
+    query(session, a, pid, start_ticks, result) catch |err| {
         if (err == error.OutOfMemory) return err;
         result.partial = true;
         result.nvml_error = @errorName(err);
     };
-    if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
-    return result;
 }
 
 // NVML v3 process lists and timestamped utilization are separate driver interfaces.
@@ -162,22 +178,285 @@ fn latest(samples: []const Sample, pid: u32, since: u64, now: u64) ?Utilization 
     return found;
 }
 
-fn query(a: Allocator, pid: u32, start_ticks: u64, result: *Snapshot) !void {
+/// Independent device groups. Defaults discover identity only.
+pub const Selection = struct {
+    energy: bool = false,
+    power: bool = false,
+    clocks: bool = false,
+    temperature: bool = false,
+    pcie: bool = false,
+    pstate: bool = false,
+    memory: bool = false,
+    activity: bool = false,
+};
+
+/// Board values never belong to a process. PCIe direction is GPU-centric;
+/// NVML reports KB/s sampled over a short window, not cumulative bytes.
+pub const Board = struct {
+    uuid: []const u8,
+    pci_bdf: []const u8,
+    energy_mj: ?u64 = null,
+    power_mw: ?u32 = null,
+    graphics_mhz: ?u32 = null,
+    memory_mhz: ?u32 = null,
+    temperature_c: ?u32 = null,
+    rx_kb_s: ?u32 = null,
+    tx_kb_s: ?u32 = null,
+    pstate: ?u32 = null,
+    memory_total_bytes: ?u64 = null,
+    memory_used_bytes: ?u64 = null,
+    busy_percent: ?u32 = null,
+    memory_activity_percent: ?u32 = null,
+    partial: bool = false,
+};
+
+/// NVIDIA device observations; partial includes failed device discovery.
+pub const Boards = struct {
+    devices: []const Board = &.{},
+    partial: bool = false,
+};
+
+const Pci = extern struct {
+    legacy: [16]u8,
+    domain: u32,
+    bus: u32,
+    device: u32,
+    device_id: u32,
+    subsystem_id: u32,
+    bdf: [32]u8,
+};
+const Memory = extern struct { total: u64, free: u64, used: u64 };
+const Activity = extern struct { gpu: u32, memory: u32 };
+const Status = *const fn () callconv(.c) c_int;
+const Count = *const fn (*u32) callconv(.c) c_int;
+const Handle = *const fn (u32, *Device) callconv(.c) c_int;
+const Uuid = *const fn (Device, [*]u8, u32) callconv(.c) c_int;
+const Metric = *const fn (Device, *u32) callconv(.c) c_int;
+const Indexed = *const fn (Device, u32, *u32) callconv(.c) c_int;
+const ProcessUtil = *const fn (Device, [*]Sample, *u32, u64) callconv(.c) c_int;
+const max_devices = 64;
+
+// One loader and symbol table per invocation. Never cache by enumeration index.
+const Nvml = struct {
+    lib: std.DynLib,
+    shutdown: Status,
+    count: Count,
+    handle: Handle,
+    uuid: Uuid,
+    pci: ?*const fn (Device, *Pci) callconv(.c) c_int,
+    energy: ?*const fn (Device, *u64) callconv(.c) c_int,
+    memory: ?*const fn (Device, *Memory) callconv(.c) c_int,
+    activity: ?*const fn (Device, *Activity) callconv(.c) c_int,
+    power: ?Metric,
+    pstate: ?Metric,
+    clocks: ?Indexed,
+    temperature: ?Indexed,
+    pcie: ?Indexed,
+    processes: [2]?List,
+    utilization: ?ProcessUtil,
+
+    fn open() !Nvml {
+        if (comptime !@import("builtin").link_libc or @import("builtin").link_mode == .static) return error.DynamicLoaderUnavailable;
+        var lib = try std.DynLib.open("libnvidia-ml.so.1");
+        errdefer lib.close();
+        const init = lib.lookup(Status, "nvmlInit_v2") orelse return error.MissingNvml;
+        const api = Nvml{
+            .lib = lib,
+            .shutdown = lib.lookup(Status, "nvmlShutdown") orelse return error.MissingNvml,
+            .count = lib.lookup(Count, "nvmlDeviceGetCount_v2") orelse return error.MissingNvml,
+            .handle = lib.lookup(Handle, "nvmlDeviceGetHandleByIndex_v2") orelse return error.MissingNvml,
+            .uuid = lib.lookup(Uuid, "nvmlDeviceGetUUID") orelse return error.MissingNvml,
+            .pci = lib.lookup(*const fn (Device, *Pci) callconv(.c) c_int, "nvmlDeviceGetPciInfo_v3"),
+            .energy = lib.lookup(*const fn (Device, *u64) callconv(.c) c_int, "nvmlDeviceGetTotalEnergyConsumption"),
+            .memory = lib.lookup(*const fn (Device, *Memory) callconv(.c) c_int, "nvmlDeviceGetMemoryInfo"),
+            .activity = lib.lookup(*const fn (Device, *Activity) callconv(.c) c_int, "nvmlDeviceGetUtilizationRates"),
+            .power = lib.lookup(Metric, "nvmlDeviceGetPowerUsage"),
+            .pstate = lib.lookup(Metric, "nvmlDeviceGetPerformanceState"),
+            .clocks = lib.lookup(Indexed, "nvmlDeviceGetClockInfo"),
+            .temperature = lib.lookup(Indexed, "nvmlDeviceGetTemperature"),
+            .pcie = lib.lookup(Indexed, "nvmlDeviceGetPcieThroughput"),
+            .processes = .{ lib.lookup(List, "nvmlDeviceGetGraphicsRunningProcesses_v3"), lib.lookup(List, "nvmlDeviceGetComputeRunningProcesses_v3") },
+            .utilization = lib.lookup(ProcessUtil, "nvmlDeviceGetProcessUtilization"),
+        };
+        if (init() != 0) return error.NvmlInit;
+        return api;
+    }
+
+    fn deviceCount(self: *const Nvml) !u32 {
+        var n: u32 = 0;
+        if (self.count(&n) != 0 or n > max_devices) return error.NvmlCount;
+        return n;
+    }
+
+    fn readUuid(self: *const Nvml, a: Allocator, dev: Device) ![]const u8 {
+        var id: [96]u8 = @splat(0);
+        if (self.uuid(dev, &id, id.len) != 0) return error.NvmlUuid;
+        const bytes = std.mem.sliceTo(&id, 0);
+        if (bytes.len == 0 or bytes.len == id.len) return error.NvmlUuid;
+        return a.dupe(u8, bytes);
+    }
+};
+
+fn normalizeBdf(raw: []const u8) ![12]u8 {
+    const bdf = if (raw.len == 16 and std.mem.startsWith(u8, raw, "0000")) raw[4..] else raw;
+    if (bdf.len != 12 or bdf[4] != ':' or bdf[7] != ':' or bdf[10] != '.') return error.InvalidDevice;
+    var out: [12]u8 = undefined;
+    for (bdf, 0..) |ch, i| {
+        if (i != 4 and i != 7 and i != 10 and !std.ascii.isHex(ch)) return error.InvalidDevice;
+        out[i] = std.ascii.toLower(ch);
+    }
+    if (out[8] > '1' or out[11] > '7') return error.InvalidDevice;
+    return out;
+}
+
+fn scalar(dev: Device, get: ?Metric) ?u32 {
+    var value: u32 = 0;
+    if ((get orelse return null)(dev, &value) != 0) return null;
+    return value;
+}
+
+fn indexed(dev: Device, get: ?Indexed, index: u32) ?u32 {
+    var value: u32 = 0;
+    if ((get orelse return null)(dev, index, &value) != 0) return null;
+    return value;
+}
+
+fn readCounters(api: *const Nvml, dev: Device, select: Selection, row: *Board) void {
+    if (select.energy) {
+        var mj: u64 = 0;
+        if (api.energy) |get| {
+            if (get(dev, &mj) == 0) row.energy_mj = mj;
+        }
+        if (row.energy_mj == null) row.partial = true;
+    }
+    if (select.power) {
+        row.power_mw = scalar(dev, api.power);
+        if (row.power_mw == null) row.partial = true;
+    }
+    if (select.pstate) {
+        if (scalar(dev, api.pstate)) |state| {
+            if (state <= 15) row.pstate = state;
+        }
+        if (row.pstate == null) row.partial = true;
+    }
+    if (select.temperature) {
+        row.temperature_c = indexed(dev, api.temperature, 0);
+        if (row.temperature_c == null) row.partial = true;
+    }
+    if (select.clocks) {
+        row.graphics_mhz = indexed(dev, api.clocks, 0);
+        row.memory_mhz = indexed(dev, api.clocks, 2);
+        if (row.graphics_mhz == null or row.memory_mhz == null) row.partial = true;
+    }
+    if (select.pcie) {
+        row.tx_kb_s = indexed(dev, api.pcie, 0);
+        row.rx_kb_s = indexed(dev, api.pcie, 1);
+        if (row.tx_kb_s == null or row.rx_kb_s == null) row.partial = true;
+    }
+    if (select.memory) {
+        var memory: Memory = undefined;
+        if (api.memory) |get| {
+            if (get(dev, &memory) == 0 and memory.used <= memory.total) {
+                row.memory_total_bytes = memory.total;
+                row.memory_used_bytes = memory.used;
+            }
+        }
+        if (row.memory_total_bytes == null) row.partial = true;
+    }
+    if (select.activity) {
+        var rates: Activity = undefined;
+        if (api.activity) |get| {
+            if (get(dev, &rates) == 0 and rates.gpu <= 100 and rates.memory <= 100) {
+                row.busy_percent = rates.gpu;
+                row.memory_activity_percent = rates.memory;
+            }
+        }
+        if (row.busy_percent == null) row.partial = true;
+    }
+}
+
+/// One caller-owned sampling window. A missing loader is remembered only for
+/// this window. Per-sample arenas may be reset without affecting the session.
+pub const Session = struct {
+    driver: ?Nvml = null,
+    failure: ?(std.DynLib.Error || error{ DynamicLoaderUnavailable, MissingNvml, NvmlInit }) = null,
+
+    fn getDriver(self: *Session) !*const Nvml {
+        if (self.failure) |err| return err;
+        if (self.driver == null) self.driver = Nvml.open() catch |err| {
+            self.failure = err;
+            return err;
+        };
+        return &self.driver.?;
+    }
+
+    fn close(self: *Session) bool {
+        defer self.* = .{};
+        if (self.driver) |*api| {
+            defer api.lib.close();
+            return api.shutdown() == 0;
+        }
+        return true;
+    }
+
+    /// Release the optional driver; safe even when no NVIDIA reader ran.
+    pub fn deinit(self: *Session) void {
+        if (!self.close()) std.log.warn("NVML shutdown failed", .{});
+    }
+
+    /// Collect only requested NVIDIA board counters, not per-process telemetry.
+    pub fn boards(self: *Session, a: Allocator, select: Selection) !Boards {
+        const api = try self.getDriver();
+        const pci = api.pci orelse return error.MissingNvml;
+        const n = try api.deviceCount();
+        const rows = try a.alloc(Board, n);
+        var length: usize = 0;
+        var partial = false;
+        for (0..n) |i| {
+            var dev: Device = undefined;
+            var info: Pci = undefined;
+            if (api.handle(@intCast(i), &dev) != 0 or pci(dev, &info) != 0) {
+                partial = true;
+                continue;
+            }
+            const bdf = normalizeBdf(std.mem.sliceTo(&info.bdf, 0)) catch {
+                partial = true;
+                continue;
+            };
+            const id = api.readUuid(a, dev) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                partial = true;
+                continue;
+            };
+            var row = Board{ .uuid = id, .pci_bdf = try a.dupe(u8, &bdf) };
+            readCounters(api, dev, select, &row);
+            if (row.partial) partial = true;
+            rows[length] = row;
+            length += 1;
+        }
+        return .{ .devices = rows[0..length], .partial = partial };
+    }
+
+    /// NVIDIA-only interval tick after a full scan identified NVIDIA usage.
+    pub fn readNvidia(self: *Session, io: std.Io, a: Allocator, pid: i32, start_ticks: u64) !Snapshot {
+        if (pid <= 0) return error.InvalidPid;
+        if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
+        var result: Snapshot = .{};
+        try addNvidia(self, a, @intCast(pid), start_ticks, &result);
+        if ((try proc.stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
+        return result;
+    }
+
+    /// Collect process counters with identity checks around the entire scan.
+    pub fn readProcess(self: *Session, io: std.Io, a: Allocator, pid: i32, start_ticks: u64) !Snapshot {
+        return scan(self, io, a, pid, start_ticks);
+    }
+};
+
+fn query(session: *Session, a: Allocator, pid: u32, start_ticks: u64, result: *Snapshot) !void {
     if (comptime !@import("builtin").link_libc or @import("builtin").link_mode == .static) return error.DynamicLoaderUnavailable;
-    var lib = try std.DynLib.open("libnvidia-ml.so.1");
-    defer lib.close();
-    const init = lib.lookup(*const fn () callconv(.c) c_int, "nvmlInit_v2") orelse return error.MissingNvml;
-    const shutdown = lib.lookup(*const fn () callconv(.c) c_int, "nvmlShutdown") orelse return error.MissingNvml;
-    const count = lib.lookup(*const fn (*u32) callconv(.c) c_int, "nvmlDeviceGetCount_v2") orelse return error.MissingNvml;
-    const handle = lib.lookup(*const fn (u32, *Device) callconv(.c) c_int, "nvmlDeviceGetHandleByIndex_v2") orelse return error.MissingNvml;
-    const uuid = lib.lookup(*const fn (Device, [*]u8, u32) callconv(.c) c_int, "nvmlDeviceGetUUID") orelse return error.MissingNvml;
-    const util = lib.lookup(*const fn (Device, [*]Sample, *u32, u64) callconv(.c) c_int, "nvmlDeviceGetProcessUtilization");
-    if (init() != 0) return error.NvmlInit;
-    defer if (shutdown() != 0) {
-        result.partial = true;
-    };
-    var devices: u32 = 0;
-    if (count(&devices) != 0 or devices > 64) return error.NvmlCount;
+    const api = try session.getDriver();
+    const devices = try api.deviceCount();
     const hz = std.c.getauxval(std.elf.AT.CLKTCK);
     if (hz == 0) return error.Clock;
     const boot_us = try clock.now(.BOOTTIME) / 1000;
@@ -188,14 +467,14 @@ fn query(a: Allocator, pid: u32, start_ticks: u64, result: *Snapshot) !void {
     var rows: std.ArrayList(Nvidia) = .empty;
     for (0..devices) |i| {
         var dev: Device = undefined;
-        if (handle(@intCast(i), &dev) != 0) {
+        if (api.handle(@intCast(i), &dev) != 0) {
             result.partial = true;
             continue;
         }
         var active = false;
         var memory: ?u64 = null;
-        inline for (.{ "nvmlDeviceGetGraphicsRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses_v3" }) |symbol| {
-            if (lib.lookup(List, symbol)) |list| {
+        for (api.processes) |maybe_list| {
+            if (maybe_list) |list| {
                 var entries: [256]Process = undefined;
                 var n: u32 = entries.len;
                 if (list(dev, &n, &entries) == 0 and n <= entries.len) {
@@ -207,10 +486,8 @@ fn query(a: Allocator, pid: u32, start_ticks: u64, result: *Snapshot) !void {
             } else result.partial = true;
         }
         if (!active) continue;
-        var id: [96]u8 = @splat(0);
-        if (uuid(dev, &id, id.len) != 0) return error.NvmlUuid;
-        var row = Nvidia{ .uuid = try a.dupe(u8, std.mem.sliceTo(&id, 0)), .framebuffer_bytes = memory, .utilization = null };
-        if (util) |get| {
+        var row = Nvidia{ .uuid = try api.readUuid(a, dev), .framebuffer_bytes = memory, .utilization = null };
+        if (api.utilization) |get| {
             var samples: [1024]Sample = undefined;
             var n: u32 = samples.len;
             const rc = get(dev, &samples, &n, since);
@@ -263,4 +540,41 @@ test "newest in-window NVML sample wins regardless of order" {
     var future = old;
     future.timestamp = 14;
     try std.testing.expectEqual(27, latest(&.{ future, fresh, old }, 12, 8, 12).?.sm_percent);
+}
+
+test "PCI identity preserves function, rejects truncated domains and non-device fields" {
+    try std.testing.expectEqualStrings("0000:ab:1f.7", &(try normalizeBdf("00000000:AB:1F.7")));
+    try std.testing.expectEqualStrings("1234:01:00.0", &(try normalizeBdf("1234:01:00.0")));
+    for ([_][]const u8{ "FFFF0000:AB:00.0", "0000:ab:20.0", "0000:01:00.8", "0000:0g:00.0", "" }) |bad| {
+        try std.testing.expectError(error.InvalidDevice, normalizeBdf(bad));
+    }
+}
+
+test "NVIDIA failure remains cached until window ends; PID checks precede driver work" {
+    var session = Session{ .failure = error.NvmlInit };
+    try std.testing.expectError(error.NvmlInit, session.boards(std.testing.allocator, .{}));
+    try std.testing.expectError(error.ProcessIdentityChanged, session.readNvidia(std.testing.io, std.testing.allocator, std.os.linux.getpid(), std.math.maxInt(u64)));
+    session.deinit();
+    try std.testing.expect(session.failure == null and session.driver == null);
+}
+
+test "optional dynamic NVML session reads selected groups twice without retaining arenas" {
+    if (comptime !@import("builtin").link_libc or @import("builtin").link_mode == .static) return error.SkipZigTest;
+    var session: Session = .{};
+    defer session.deinit();
+    for (0..2) |i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const all = i == 1;
+        const result = session.boards(arena.allocator(), .{ .power = true, .energy = all, .activity = all, .pcie = all, .clocks = all, .memory = all, .temperature = all, .pstate = all }) catch |err| {
+            if (session.failure != null) return error.SkipZigTest;
+            return err;
+        };
+        try std.testing.expect(result.devices.len <= max_devices);
+        for (result.devices) |row| {
+            try std.testing.expect(row.uuid.len != 0 and row.pci_bdf.len == 12);
+            if (!all) try std.testing.expect(row.energy_mj == null and row.graphics_mhz == null and row.memory_total_bytes == null);
+            if (!row.partial) try std.testing.expect(row.power_mw != null);
+        }
+    }
 }

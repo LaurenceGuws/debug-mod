@@ -27,12 +27,31 @@ unique clients. Count each driver/device/client identity once per snapshot.
 Engine counters are cumulative nanoseconds; resident memory is in bytes by
 region. Missing keys are unknown, not zeros. Different engines may overlap.
 
-Only an observed NVIDIA device descriptor enables optional runtime NVML
+For process reads only an observed NVIDIA device descriptor enables optional runtime NVML
 loading in a dynamically linked libc consumer. Graphics and compute lists
 are not summed. Utilization is the latest matching sample within five seconds
 and after process birth, with its driver timestamp in microseconds. A repeated
 timestamp is not new data. Missing samples are null. The memory activity
 percentage is not framebuffer occupancy. Non-atomic results may be partial.
+
+## Bounded intervals
+
+Use `proc.observe` at each boundary. Select scheduler counters (main
+thread only), storage, RSS or PSS independently. `proc.delta` rejects
+changed PID/start ticks and decreasing counters. Compare within one boot;
+the caller owns the monotonic clock and conversion from ticks to seconds.
+`proc.findApp` matches visible executable basenames exactly, with at most
+8,192 directory entries and 16 candidates. Require a complete unique match
+and use `proc.verifyApp` at both boundaries to detect an executable change.
+
+Keep one `gpu.Session` for an observation and defer its `deinit`.
+`readProcess` checks descriptors at the boundaries; `readNvidia` can sample
+between them without repeating the scan. `boards` explicitly selects
+device counters by group. Match UUID and PCI address, never a device
+index. Energy is cumulative mJ; power is a gauge in mW. A GPU receiving
+data over PCIe reports RX. Query energy at boundaries rather than each tick.
+Callers choose cadence, clear temporary storage between samples, and
+deduplicate utilization timestamps before summarizing.
 
 ## Development
 

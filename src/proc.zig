@@ -106,10 +106,128 @@ pub fn parseStat(bytes: []const u8) !ParsedStat {
 
 /// Sample direct child CPU and fault counters.
 pub fn stat(io: Io, pid: i32) !Stat {
-    const a = std.heap.page_allocator;
-    const bytes = try read(io, a, pid, "stat");
-    defer a.free(bytes);
-    return (try parseStat(bytes)).counts;
+    var buffer: [4096]u8 = undefined;
+    return (try parseStat(try readFileInto(io, pid, "stat", &buffer))).counts;
+}
+
+/// Process-wide stat counters are always included. Only pss walks memory maps.
+pub const Selection = struct {
+    scheduler: bool = false,
+    storage: bool = false,
+    memory: bool = false,
+    pss: bool = false,
+};
+
+/// Linux schedstat describes the leader, not the sum of all threads.
+pub const Scheduler = struct { runtime_ns: u64, wait_ns: u64, timeslices: u64 };
+
+/// Kernel storage accounting, not bytes passed to read/write syscalls.
+pub const Storage = struct { read_bytes: u64, write_bytes: u64 };
+
+/// Bounded, non-atomic observation. Missing optional counters stay null.
+pub const Observation = struct {
+    pid: i32,
+    counts: Stat,
+    main_thread: ?Scheduler = null,
+    storage: ?Storage = null,
+    rss_kib: ?u64 = null,
+    pss_kib: ?u64 = null,
+};
+
+fn scalar(bytes: []const u8, key: []const u8, kib: bool) ?u64 {
+    var result: ?u64 = null;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, key) or line.len == key.len or line[key.len] != ':') continue;
+        const field = counter(line) orelse return null;
+        if (result != null or field.kib != kib) return null;
+        result = std.fmt.parseInt(u64, field.value, 10) catch return null;
+    }
+    return result;
+}
+
+fn scheduler(bytes: []const u8) ?Scheduler {
+    var fields = std.mem.tokenizeAny(u8, bytes, " \t\n");
+    const result: Scheduler = .{
+        .runtime_ns = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null,
+        .wait_ns = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null,
+        .timeslices = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null,
+    };
+    if (fields.next() != null) return null;
+    return result;
+}
+
+fn storageCounters(bytes: []const u8) ?Storage {
+    return .{
+        .read_bytes = scalar(bytes, "read_bytes", false) orelse return null,
+        .write_bytes = scalar(bytes, "write_bytes", false) orelse return null,
+    };
+}
+
+/// Linux accepts a TID under /proc too. Never label one thread as a whole process.
+pub fn observe(io: Io, pid: i32, selection: Selection) !Observation {
+    if (pid <= 0) return error.InvalidPid;
+    var result: Observation = .{ .pid = pid, .counts = try stat(io, pid) };
+    var buf: [8192]u8 = undefined;
+    const status = try readFileInto(io, pid, "status", &buf);
+    const leader = scalar(status, "Tgid", false) orelse return error.InvalidStatus;
+    if (leader != pid) return error.NotProcessLeader;
+    if (selection.memory) result.rss_kib = scalar(status, "VmRSS", true);
+    if (selection.scheduler) {
+        if (readFileInto(io, pid, "schedstat", &buf) catch null) |bytes| result.main_thread = scheduler(bytes);
+    }
+    if (selection.storage) {
+        if (readFileInto(io, pid, "io", &buf) catch null) |bytes| result.storage = storageCounters(bytes);
+    }
+    if (selection.pss) {
+        if (readFileInto(io, pid, "smaps_rollup", &buf) catch null) |bytes| {
+            result.pss_kib = scalar(bytes, "Pss", true);
+            if (selection.memory) result.rss_kib = scalar(bytes, "Rss", true) orelse result.rss_kib;
+        }
+    }
+    if ((try stat(io, pid)).start_ticks != result.counts.start_ticks) return error.ProcessIdentityChanged;
+    return result;
+}
+
+/// Interval counters only. Memory and thread counts are gauges, not deltas.
+pub const Delta = struct {
+    user_ticks: u64,
+    system_ticks: u64,
+    cpu_ticks: u64,
+    minor_faults: u64,
+    major_faults: u64,
+    main_thread: ?Scheduler,
+    storage: ?Storage,
+};
+
+fn change(before: u64, after: u64) !u64 {
+    return std.math.sub(u64, after, before) catch return error.CounterReset;
+}
+
+fn optionalDelta(comptime T: type, before: ?T, after: ?T) !?T {
+    const first = before orelse return null;
+    const last = after orelse return null;
+    var result: T = undefined;
+    inline for (@typeInfo(T).@"struct".field_names) |field| {
+        @field(result, field) = try change(@field(first, field), @field(last, field));
+    }
+    return result;
+}
+
+/// Compare live boundaries from the same boot. Never subtract a reused PID.
+pub fn delta(before: Observation, after: Observation) !Delta {
+    const a = before.counts;
+    const b = after.counts;
+    if (before.pid != after.pid or a.start_ticks != b.start_ticks) return error.ProcessIdentityChanged;
+    return .{
+        .user_ticks = try change(a.user_ticks, b.user_ticks),
+        .system_ticks = try change(a.system_ticks, b.system_ticks),
+        .cpu_ticks = try change(a.cpu_ticks, b.cpu_ticks),
+        .minor_faults = try change(a.minor_faults, b.minor_faults),
+        .major_faults = try change(a.major_faults, b.major_faults),
+        .main_thread = try optionalDelta(Scheduler, before.main_thread, after.main_thread),
+        .storage = try optionalDelta(Storage, before.storage, after.storage),
+    };
 }
 
 /// One proc counter value, borrowed from a line.
@@ -284,4 +402,137 @@ pub fn sameDescriptors(first: Descriptors, second: Descriptors) bool {
         if (!std.mem.eql(u8, value, second.map.get(key) orelse return false)) return false;
     }
     return true;
+}
+
+/// Bounded census of visible executable basenames. Never choose from a truncated list.
+pub const Matches = struct {
+    pids: [16]i32 = @splat(0),
+    count: usize = 0,
+    partial: bool = false,
+
+    fn add(self: *Matches, pid: i32) void {
+        if (self.count == self.pids.len) {
+            self.partial = true;
+            return;
+        }
+        self.pids[self.count] = pid;
+        self.count += 1;
+    }
+
+    /// Return an unambiguous PID or let the caller report the candidate list.
+    pub fn unique(self: *const Matches) !i32 {
+        if (self.partial) return error.AppSearchIncomplete;
+        return switch (self.count) {
+            0 => error.AppNotFound,
+            1 => self.pids[0],
+            else => error.AmbiguousApp,
+        };
+    }
+};
+
+fn matchesApp(io: Io, pid: i32, name: []const u8) !bool {
+    var path: [32]u8 = undefined;
+    var target: [4096]u8 = undefined;
+    const link = try std.fmt.bufPrint(&path, "/proc/{d}/exe", .{pid});
+    const len = try Io.Dir.cwd().readLink(io, link, &target);
+    if (len == target.len) return error.DescriptorTargetLimit;
+    return std.mem.eql(u8, std.fs.path.basename(target[0..len]), name);
+}
+
+/// Resolve once outside the sampling loop. Ignore invisible or exited processes.
+/// Executable names come from /proc/PID/exe, not the truncated comm or argv.
+pub fn findApp(io: Io, name: []const u8) !Matches {
+    if (name.len == 0 or name.len > 255 or std.mem.indexOfAny(u8, name, "/\x00") != null) return error.InvalidApp;
+    var directory = try Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true });
+    defer directory.close(io);
+    var entries = directory.iterate();
+    var result: Matches = .{};
+    var visited: usize = 0;
+    while (try entries.next(io)) |entry| {
+        if (visited == 8192) {
+            result.partial = true;
+            break;
+        }
+        visited += 1;
+        if (!std.ascii.isDigit(entry.name[0])) continue;
+        const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
+        const matches = matchesApp(io, pid, name) catch |err| switch (err) {
+            error.AccessDenied, error.FileNotFound => continue,
+            else => return err,
+        };
+        if (matches) result.add(pid);
+        if (result.partial) break;
+    }
+    std.mem.sort(i32, result.pids[0..result.count], {}, std.sort.asc(i32));
+    return result;
+}
+
+/// Guard the interval boundary against a replaced PID or a different executable.
+pub fn verifyApp(io: Io, pid: i32, start_ticks: u64, name: []const u8) !void {
+    if (!try matchesApp(io, pid, name)) return error.ProcessIdentityChanged;
+    if ((try stat(io, pid)).start_ticks != start_ticks) return error.ProcessIdentityChanged;
+}
+
+test "executable lookup is exact and rejects ambiguous or incomplete results" {
+    var matches: Matches = .{};
+    try std.testing.expectError(error.AppNotFound, matches.unique());
+    matches.add(1);
+    try std.testing.expectEqual(1, try matches.unique());
+    for (2..17) |pid| matches.add(@intCast(pid));
+    try std.testing.expectError(error.AmbiguousApp, matches.unique());
+    matches.add(17);
+    try std.testing.expectError(error.AppSearchIncomplete, matches.unique());
+
+    const io = std.testing.io;
+    try std.testing.expectError(error.InvalidApp, findApp(io, "bin/test"));
+    try std.testing.expectError(error.InvalidApp, findApp(io, ""));
+    try std.testing.expectError(error.InvalidApp, findApp(io, &@as([256]u8, @splat(120))));
+    const pid = std.os.linux.getpid();
+    var buffer: [4096]u8 = undefined;
+    const len = try Io.Dir.cwd().readLink(io, "/proc/self/exe", &buffer);
+    const name = std.fs.path.basename(buffer[0..len]);
+    const live = try findApp(io, name);
+    if (!live.partial) try std.testing.expect(std.mem.indexOfScalar(i32, live.pids[0..live.count], pid) != null);
+    const ticks = (try stat(io, pid)).start_ticks;
+    try verifyApp(io, pid, ticks, name);
+    try std.testing.expectError(error.ProcessIdentityChanged, verifyApp(io, pid, ticks, name[1..]));
+}
+
+test "unavailable optional counters differ from zero and reject malformed fields" {
+    try std.testing.expectEqual(Scheduler{ .runtime_ns = 31, .wait_ns = 0, .timeslices = 5 }, scheduler("31 0 5\n").?);
+    try std.testing.expect(scheduler("31 5") == null);
+    try std.testing.expect(scheduler("31 5 0 2") == null);
+    const storage = "read_bytes: 0\nwrite_bytes: 30\ncancelled_write_bytes: 7\n";
+    try std.testing.expectEqual(Storage{ .read_bytes = 0, .write_bytes = 30 }, storageCounters(storage).?);
+    try std.testing.expect(storageCounters(storage ++ "read_bytes: 12\n") == null);
+    try std.testing.expect(storageCounters("read_bytes: 7 kB\nwrite_bytes: 42") == null);
+    try std.testing.expectEqual(@as(?u64, 28), scalar("Pss_Anon: 19 kB\nPss: 28 kB", "Pss", true));
+}
+
+test "process interval rejects PID reuse and counter resets" {
+    const io = std.testing.io;
+    const pid = std.os.linux.getpid();
+    try std.testing.expectError(error.InvalidPid, observe(io, 0, .{}));
+    const cheap = try observe(io, pid, .{});
+    try std.testing.expect(cheap.main_thread == null and cheap.storage == null and cheap.rss_kib == null and cheap.pss_kib == null);
+    const full = try observe(io, pid, .{ .scheduler = true, .storage = true, .memory = true, .pss = true });
+    try std.testing.expect(full.rss_kib.? > 0 and full.pss_kib.? > 0);
+    try std.testing.expect((try delta(cheap, full)).storage == null);
+    var a = cheap;
+    a.main_thread = .{ .runtime_ns = 23, .wait_ns = 34, .timeslices = 7 };
+    a.storage = .{ .read_bytes = 160, .write_bytes = 256 };
+    var b = a;
+    b.main_thread.?.wait_ns += 10;
+    b.storage.?.read_bytes += 20;
+    const diff = try delta(a, b);
+    try std.testing.expectEqual(10, diff.main_thread.?.wait_ns);
+    try std.testing.expectEqual(20, diff.storage.?.read_bytes);
+    try std.testing.expectError(error.CounterReset, delta(b, a));
+    b.counts.cpu_ticks += 1;
+    try std.testing.expectError(error.CounterReset, delta(b, a));
+    b.counts.start_ticks += 1;
+    try std.testing.expectError(error.ProcessIdentityChanged, delta(a, b));
+    b = a;
+    b.pid += 1;
+    try std.testing.expectError(error.ProcessIdentityChanged, delta(a, b));
 }
