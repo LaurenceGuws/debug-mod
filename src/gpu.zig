@@ -19,6 +19,8 @@ pub const Utilization = struct {
     timestamp_us: u64,
     sm_percent: u32,
     memory_activity_percent: u32,
+    encoder_percent: ?u32 = null,
+    decoder_percent: ?u32 = null,
 };
 
 /// Device UUID is stable across driver enumeration order.
@@ -175,7 +177,13 @@ fn latest(samples: []const Sample, pid: u32, since: u64, now: u64) ?Utilization 
     for (samples) |s| {
         if (s.pid != pid or s.timestamp <= since or s.timestamp > now or s.sm > 100 or s.memory > 100) continue;
         if (found) |prior| if (prior.timestamp_us >= s.timestamp) continue;
-        found = .{ .timestamp_us = s.timestamp, .sm_percent = s.sm, .memory_activity_percent = s.memory };
+        found = .{
+            .timestamp_us = s.timestamp,
+            .sm_percent = s.sm,
+            .memory_activity_percent = s.memory,
+            .encoder_percent = if (s.encoder <= 100) s.encoder else null,
+            .decoder_percent = if (s.decoder <= 100) s.decoder else null,
+        };
     }
     return found;
 }
@@ -190,13 +198,19 @@ pub const Selection = struct {
     pstate: bool = false,
     memory: bool = false,
     activity: bool = false,
+    video: bool = false,
 };
+
+/// Each video engine has its own driver sampling period, not the caller's interval.
+pub const Video = struct { percent: u32, period_us: u32 };
 
 /// Board values never belong to a process. PCIe direction is GPU-centric;
 /// NVML reports KB/s sampled over a short window, not cumulative bytes.
 pub const Board = struct {
     uuid: []const u8,
     pci_bdf: []const u8,
+    encoder: ?Video = null,
+    decoder: ?Video = null,
     energy_mj: ?u64 = null,
     power_mw: ?u32 = null,
     graphics_mhz: ?u32 = null,
@@ -235,6 +249,7 @@ const Handle = *const fn (u32, *Device) callconv(.c) c_int;
 const Uuid = *const fn (Device, [*]u8, u32) callconv(.c) c_int;
 const Metric = *const fn (Device, *u32) callconv(.c) c_int;
 const Indexed = *const fn (Device, u32, *u32) callconv(.c) c_int;
+const VideoUtil = *const fn (Device, *u32, *u32) callconv(.c) c_int;
 const ProcessUtil = *const fn (Device, [*]Sample, *u32, u64) callconv(.c) c_int;
 const max_devices = 64;
 
@@ -254,6 +269,8 @@ const Nvml = struct {
     clocks: ?Indexed,
     temperature: ?Indexed,
     pcie: ?Indexed,
+    encoder: ?VideoUtil,
+    decoder: ?VideoUtil,
     processes: [2]?List,
     utilization: ?ProcessUtil,
 
@@ -276,6 +293,8 @@ const Nvml = struct {
             .pstate = lib.lookup(Metric, "nvmlDeviceGetPerformanceState"),
             .clocks = lib.lookup(Indexed, "nvmlDeviceGetClockInfo"),
             .temperature = lib.lookup(Indexed, "nvmlDeviceGetTemperature"),
+            .encoder = lib.lookup(VideoUtil, "nvmlDeviceGetEncoderUtilization"),
+            .decoder = lib.lookup(VideoUtil, "nvmlDeviceGetDecoderUtilization"),
             .pcie = lib.lookup(Indexed, "nvmlDeviceGetPcieThroughput"),
             .processes = .{ lib.lookup(List, "nvmlDeviceGetGraphicsRunningProcesses_v3"), lib.lookup(List, "nvmlDeviceGetComputeRunningProcesses_v3") },
             .utilization = lib.lookup(ProcessUtil, "nvmlDeviceGetProcessUtilization"),
@@ -323,7 +342,20 @@ fn indexed(dev: Device, get: ?Indexed, index: u32) ?u32 {
     return value;
 }
 
+fn videoRate(dev: Device, read_rate: ?VideoUtil) ?Video {
+    const get = read_rate orelse return null;
+    var percent: u32 = 0;
+    var period: u32 = 0;
+    if (get(dev, &percent, &period) != 0 or percent > 100 or period == 0) return null;
+    return .{ .percent = percent, .period_us = period };
+}
+
 fn readCounters(api: *const Nvml, dev: Device, select: Selection, row: *Board) void {
+    if (select.video) {
+        row.encoder = videoRate(dev, api.encoder);
+        row.decoder = videoRate(dev, api.decoder);
+        if (row.encoder == null or row.decoder == null) row.partial = true;
+    }
     if (select.energy) {
         var mj: u64 = 0;
         if (api.energy) |get| {
@@ -524,6 +556,10 @@ test "NVML samples must match PID, time window and bounds; zero is not missing" 
     try std.testing.expect(latest(&.{s}, 1, 5, 10).?.sm_percent == 0);
     try std.testing.expect(latest(&.{s}, 2, 5, 10) == null);
     try std.testing.expect(latest(&.{s}, 1, 9, 10) == null);
+    s.encoder = std.math.maxInt(u32);
+    s.decoder = 0;
+    const v = latest(&.{s}, 1, 0, 10).?;
+    try std.testing.expect(v.encoder_percent == null and v.decoder_percent.? == 0);
     s.sm = 101;
     try std.testing.expect(latest(&.{s}, 1, 0, 10) == null);
 }
@@ -570,14 +606,14 @@ test "optional dynamic NVML session reads selected groups twice without retainin
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const all = i == 1;
-        const result = session.boards(arena.allocator(), .{ .power = true, .energy = all, .activity = all, .pcie = all, .clocks = all, .memory = all, .temperature = all, .pstate = all }) catch |err| {
+        const result = session.boards(arena.allocator(), .{ .power = true, .video = all, .energy = all, .activity = all, .pcie = all, .clocks = all, .memory = all, .temperature = all, .pstate = all }) catch |err| {
             if (session.failure != null) return error.SkipZigTest;
             return err;
         };
         try std.testing.expect(result.devices.len <= max_devices);
         for (result.devices) |row| {
             try std.testing.expect(row.uuid.len != 0 and row.pci_bdf.len == 12);
-            if (!all) try std.testing.expect(row.energy_mj == null and row.graphics_mhz == null and row.memory_total_bytes == null);
+            if (!all) try std.testing.expect(row.encoder == null and row.decoder == null and row.energy_mj == null and row.graphics_mhz == null and row.memory_total_bytes == null);
             if (!row.partial) try std.testing.expect(row.power_mw != null);
         }
     }

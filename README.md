@@ -34,6 +34,10 @@ and after process birth, with its driver timestamp in microseconds. A repeated
 timestamp is not new data. Missing samples are null. The memory activity
 percentage is not framebuffer occupancy. Non-atomic results may be partial.
 
+Process encoder and decoder percentages share the existing sample timestamp.
+Invalid video fields remain null independently. Board video rates are opt-in
+and include each engine's own NVML sampling period in microseconds.
+
 ## Bounded intervals
 
 Use `proc.observe` at each boundary. Select scheduler counters (main
